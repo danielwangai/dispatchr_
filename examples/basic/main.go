@@ -66,7 +66,7 @@ func run() error {
 	// Step 4: start a worker that claims and handles jobs from the same store.
 	workerErrors := make(chan error, 1)
 	go func() {
-		worker, err := dispatchr.NewWorker(store, registry, dispatchr.WithErrorReporter(func(err error) {
+		worker, err := dispatchr.NewWorker(store, registry, dispatchr.WithWorkerID("example-worker"), dispatchr.WithErrorReporter(func(err error) {
 			logger.Error("worker cycle failed; retrying", logging.Err(err))
 		}))
 		if err != nil {

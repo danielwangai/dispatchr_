@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"sync"
@@ -187,7 +188,7 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	}
 
 	// Act: claim one job.
-	claimed, err := store.ClaimNext(context.Background())
+	claimed, err := store.ClaimNext(context.Background(), "worker-a")
 
 	// Assert: the older job is processing and has one attempt.
 	if err != nil {
@@ -195,6 +196,10 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	}
 	if claimed.ID != oldest.ID || claimed.Status != dispatchr.StatusProcessing || claimed.Attempts != 1 {
 		t.Fatalf("claimed job %#v, want oldest job processing with one attempt", claimed)
+	}
+
+	if claimed.LockedBy == nil || *claimed.LockedBy != "worker-a" {
+		t.Fatalf("locked by = %v, want worker-a", claimed.LockedBy)
 	}
 }
 
@@ -204,7 +209,7 @@ func TestStoreClaimNextReturnsNoJobAvailable(t *testing.T) {
 	clearJobs(t, pool)
 
 	// Act: claim from an empty queue.
-	_, err := postgres.NewStore(pool).ClaimNext(context.Background())
+	_, err := postgres.NewStore(pool).ClaimNext(context.Background(), "worker-a")
 
 	// Assert: no work is available.
 	if !errors.Is(err, dispatchr.ErrNoJobAvailable) {
@@ -237,15 +242,17 @@ func TestStoreClaimNextDoesNotDoubleClaimJob(t *testing.T) {
 		ready := make(chan struct{}, 2)
 		results := make(chan claimResult, 2)
 		var waitGroup sync.WaitGroup
-		for range 2 {
+		for workerNumber := range 2 {
+			workerID := fmt.Sprintf("worker-%d", workerNumber+1)
+
 			waitGroup.Add(1)
-			go func() {
+			go func(workerID string) {
 				defer waitGroup.Done()
 				ready <- struct{}{}
 				<-start
-				claimed, err := store.ClaimNext(context.Background())
+				claimed, err := store.ClaimNext(context.Background(), workerID)
 				results <- claimResult{job: claimed, err: err}
-			}()
+			}(workerID)
 		}
 
 		// Wait until both claimers are ready, then release them together.

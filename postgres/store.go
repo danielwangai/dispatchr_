@@ -54,8 +54,9 @@ func (s *Store) Get(ctx context.Context, id string) (dispatchr.Job, error) {
 }
 
 // ClaimNext atomically assigns the oldest eligible pending job to a worker.
-// It prevents concurrent workers from receiving the same job.
-func (s *Store) ClaimNext(ctx context.Context) (dispatchr.Job, error) {
+// It prevents concurrent workers from receiving the same job and ensures that job is assigned
+// to a known worker
+func (s *Store) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
 	const query = `
 		WITH next_job AS (
 			SELECT id
@@ -68,13 +69,14 @@ func (s *Store) ClaimNext(ctx context.Context) (dispatchr.Job, error) {
 		UPDATE jobs
 		SET status = $2,
 			attempts = jobs.attempts + 1,
+			locked_by = $3,
 			updated_at = NOW()
 		FROM next_job
 		WHERE jobs.id = next_job.id
 		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.locked_by, jobs.attempts,
 			jobs.max_attempts, jobs.last_error, jobs.completed_at, jobs.created_at, jobs.updated_at`
 
-	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing))
+	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing, workerID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatchr.Job{}, dispatchr.ErrNoJobAvailable
 	}
