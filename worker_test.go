@@ -93,6 +93,12 @@ func TestNewWorkerValidatesDependencies(t *testing.T) {
 	if _, err := NewWorker(store, registry); !errors.Is(err, ErrWorkerIDRequired) {
 		t.Fatalf("missing worker ID error = %v, want ErrWorkerIDRequired", err)
 	}
+	if _, err := NewWorker(store, registry, WithWorkerID("test-worker"), WithConcurrency(0)); !errors.Is(err, ErrInvalidConcurrency) {
+		t.Fatalf("zero concurrency error = %v, want ErrInvalidConcurrency", err)
+	}
+	if _, err := NewWorker(store, registry, WithWorkerID("test-worker"), WithConcurrency(-1)); !errors.Is(err, ErrInvalidConcurrency) {
+		t.Fatalf("negative concurrency error = %v, want ErrInvalidConcurrency", err)
+	}
 }
 
 type fakeStore struct {
