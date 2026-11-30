@@ -17,10 +17,12 @@ const (
 
 // Job is a unit of background work persisted and processed by Dispatchr.
 type Job struct {
-	ID          string
-	Type        string
-	Payload     json.RawMessage
-	Status      Status
+	ID      string
+	Type    string
+	Payload json.RawMessage
+	Status  Status
+	// for pending job value is nil and has value after a worker claims it(status hits processing)
+	LockedBy    *string
 	Attempts    int
 	MaxAttempts int
 	LastError   *string
