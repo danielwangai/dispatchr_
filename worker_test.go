@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -101,6 +102,114 @@ func TestNewWorkerValidatesDependencies(t *testing.T) {
 	}
 }
 
+func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
+	// worker will allow no more than 2 handlers at once
+	const concurrency = 2
+
+	// list 3 jobs: the third helps prove it waits for a free slot
+	store := &queueStore{
+		jobs: []Job{
+			{ID: "job-1", Type: "send_email", Status: StatusProcessing},
+			{ID: "job-2", Type: "send_email", Status: StatusProcessing},
+			{ID: "job-3", Type: "send_email", Status: StatusProcessing},
+		},
+	}
+
+	//
+	started := make(chan struct{}, 3)
+	release := make(chan struct{}, 3)
+
+	var handlerMu sync.Mutex
+	activeHandlers := 0
+	maxActiveHandlers := 0
+
+	registry := NewRegistry()
+	if err := registry.Register("send_email", HandlerFunc(func(context.Context, Job) error {
+		handlerMu.Lock()
+		activeHandlers++
+
+		if activeHandlers < maxActiveHandlers {
+			maxActiveHandlers = activeHandlers
+		}
+		handlerMu.Unlock()
+
+		started <- struct{}{}
+
+		<-release
+
+		handlerMu.Lock()
+		activeHandlers--
+		handlerMu.Unlock()
+
+		return nil
+	})); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+
+	// Build one worker process with two allowed execution slots.
+	worker, err := NewWorker(
+		store,
+		registry,
+		WithWorkerID("test-worker"),
+		WithConcurrency(concurrency),
+	)
+	if err != nil {
+		t.Fatalf("create worker: %v", err)
+	}
+
+	// Cancellation tells all run loops to stop claiming new jobs.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Run blocks until all slots exit, so execute it in the background.
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.Run(ctx, time.Millisecond)
+	}()
+
+	// Both permitted slots must start handlers. If only one starts, concurrent
+	// execution was not implemented correctly.
+	for range concurrency {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for handler to start")
+		}
+	}
+
+	// A third job is available, but its handler must not start while both
+	// configured slots remain blocked.
+	select {
+	case <-started:
+		t.Fatal("started more handlers than the configured concurrency")
+	case <-time.After(100 * time.Millisecond):
+		// Correct: no third handler started.
+	}
+
+	// Confirm the highest observed simultaneous-handler count obeyed the limit.
+	handlerMu.Lock()
+	maxActive := maxActiveHandlers
+	handlerMu.Unlock()
+
+	if maxActive > concurrency {
+		t.Fatalf("max active handlers = %d, want at most %d", maxActive, concurrency)
+	}
+
+	// Stop future claims, then allow the currently running handlers to finish.
+	cancel()
+	close(release)
+
+	// Run must wait for all slots to exit and return normally after cancellation.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run worker: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop after cancellation")
+	}
+}
+
 type fakeStore struct {
 	claimedJob    Job
 	claimErr      error
@@ -109,6 +218,11 @@ type fakeStore struct {
 	completedID   string
 	failedID      string
 	failureReason string
+}
+
+type queueStore struct {
+	mu   sync.Mutex
+	jobs []Job
 }
 
 func (*fakeStore) Create(context.Context, Job) error { return nil }
@@ -134,3 +248,44 @@ func (s *fakeStore) Fail(_ context.Context, id, reason string) error {
 }
 
 var _ Store = (*fakeStore)(nil)
+
+// Create is unused by this test.
+func (*queueStore) Create(context.Context, Job) error {
+	return nil
+}
+
+// Get is unused by this test.
+func (*queueStore) Get(context.Context, string) (Job, error) {
+	return Job{}, ErrNotFound
+}
+
+// ClaimNext gives each caller one distinct queued job.
+func (s *queueStore) ClaimNext(context.Context, string) (Job, error) {
+	// Lock before inspecting/removing a job so two slots cannot receive the
+	// same item from this in-memory test queue.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Match Dispatchr's real empty-queue behavior once all test jobs are used.
+	if len(s.jobs) == 0 {
+		return Job{}, ErrNoJobAvailable
+	}
+
+	// Remove and return the oldest remaining test job.
+	job := s.jobs[0]
+	s.jobs = s.jobs[1:]
+	return job, nil
+}
+
+// Complete is intentionally a no-op: this test measures handler concurrency.
+func (*queueStore) Complete(context.Context, string) error {
+	return nil
+}
+
+// Fail is intentionally a no-op: the test handler always succeeds.
+func (*queueStore) Fail(context.Context, string, string) error {
+	return nil
+}
+
+// Compile-time check that queueStore implements the public Store contract.
+var _ Store = (*queueStore)(nil)
