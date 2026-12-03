@@ -126,7 +126,7 @@ func TestJobDurabilityAcrossAPIRestartAndWorkerProcessing(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("register handler: %v", err)
 	}
-	worker, err := dispatchr.NewWorker(postgres.NewStore(secondPool), registry)
+	worker, err := dispatchr.NewWorker(postgres.NewStore(secondPool), registry, dispatchr.WithWorkerID("test-worker"))
 	if err != nil {
 		t.Fatalf("create worker: %v", err)
 	}

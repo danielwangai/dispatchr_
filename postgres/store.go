@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const jobColumns = `id, type, payload, status, attempts, max_attempts, last_error, completed_at, created_at, updated_at`
+const jobColumns = `id, type, payload, status, locked_by, attempts, max_attempts, last_error, completed_at, created_at, updated_at`
 
 // Store persists jobs in PostgreSQL.
 type Store struct {
@@ -29,9 +29,9 @@ func NewStore(pool *pgxpool.Pool) *Store {
 func (s *Store) Create(ctx context.Context, job dispatchr.Job) error {
 	const query = `
 		INSERT INTO jobs (` + jobColumns + `)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 
-	_, err := s.pool.Exec(ctx, query, job.ID, job.Type, job.Payload, job.Status,
+	_, err := s.pool.Exec(ctx, query, job.ID, job.Type, job.Payload, job.Status, job.LockedBy,
 		job.Attempts, job.MaxAttempts, job.LastError, job.CompletedAt, job.CreatedAt, job.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create job: %w", err)
@@ -54,8 +54,9 @@ func (s *Store) Get(ctx context.Context, id string) (dispatchr.Job, error) {
 }
 
 // ClaimNext atomically assigns the oldest eligible pending job to a worker.
-// It prevents concurrent workers from receiving the same job.
-func (s *Store) ClaimNext(ctx context.Context) (dispatchr.Job, error) {
+// It prevents concurrent workers from receiving the same job and ensures that job is assigned
+// to a known worker
+func (s *Store) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
 	const query = `
 		WITH next_job AS (
 			SELECT id
@@ -68,13 +69,14 @@ func (s *Store) ClaimNext(ctx context.Context) (dispatchr.Job, error) {
 		UPDATE jobs
 		SET status = $2,
 			attempts = jobs.attempts + 1,
+			locked_by = $3,
 			updated_at = NOW()
 		FROM next_job
 		WHERE jobs.id = next_job.id
-		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.attempts,
+		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.locked_by, jobs.attempts,
 			jobs.max_attempts, jobs.last_error, jobs.completed_at, jobs.created_at, jobs.updated_at`
 
-	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing))
+	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing, workerID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatchr.Job{}, dispatchr.ErrNoJobAvailable
 	}
@@ -136,7 +138,7 @@ func scanJob(row pgx.Row) (dispatchr.Job, error) {
 		payload []byte
 		status  string
 	)
-	err := row.Scan(&job.ID, &job.Type, &payload, &status, &job.Attempts,
+	err := row.Scan(&job.ID, &job.Type, &payload, &status, &job.LockedBy, &job.Attempts,
 		&job.MaxAttempts, &job.LastError, &job.CompletedAt, &job.CreatedAt, &job.UpdatedAt)
 	if err != nil {
 		return dispatchr.Job{}, err

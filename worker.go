@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -14,12 +15,18 @@ var (
 	ErrStoreRequired = errors.New("job store is required")
 	// ErrRegistryRequired indicates that a worker has no handlers to resolve jobs.
 	ErrRegistryRequired = errors.New("handler registry is required")
+	// ErrWorkerIDRequired indicates that a worker has no stable identity.
+	ErrWorkerIDRequired = errors.New("worker id is required")
+	// ErrInvalidConcurrency indicate that a worker has set a wrong concurrency of zero
+	ErrInvalidConcurrency = errors.New("worker concurrency must be greater than zero")
 )
 
 // Worker claims jobs from a Store and processes them with registered handlers.
 type Worker struct {
 	store       Store
 	registry    *Registry
+	id          string
+	concurrency int
 	reportError func(error)
 	wait        func(context.Context, time.Duration) bool
 }
@@ -37,6 +44,20 @@ func WithErrorReporter(reporter func(error)) WorkerOption {
 	}
 }
 
+// WithWorkerID assigns a stable identity to a worker.
+func WithWorkerID(id string) WorkerOption {
+	return func(worker *Worker) {
+		worker.id = id
+	}
+}
+
+// WithConcurrency limits how many jobs a worker processes simultaneously.
+func WithConcurrency(limit int) WorkerOption {
+	return func(worker *Worker) {
+		worker.concurrency = limit
+	}
+}
+
 // NewWorker creates a worker with a Store and handler Registry.
 func NewWorker(store Store, registry *Registry, options ...WorkerOption) (*Worker, error) {
 	if store == nil {
@@ -49,19 +70,30 @@ func NewWorker(store Store, registry *Registry, options ...WorkerOption) (*Worke
 	worker := &Worker{
 		store:       store,
 		registry:    registry,
+		concurrency: 1,
 		reportError: func(error) {},
 		wait:        waitForNextPoll,
 	}
+
 	for _, option := range options {
 		option(worker)
 	}
+
+	if worker.id == "" {
+		return nil, ErrWorkerIDRequired
+	}
+
+	if worker.concurrency <= 0 {
+		return nil, ErrInvalidConcurrency
+	}
+
 	return worker, nil
 }
 
 // RunOnce claims and processes one job. Handler failures are persisted as failed
 // jobs; only claim and state-transition failures are returned to the caller.
 func (w *Worker) RunOnce(ctx context.Context) error {
-	job, err := w.store.ClaimNext(ctx)
+	job, err := w.store.ClaimNext(ctx, w.id)
 	if err != nil {
 		return fmt.Errorf("claim next job: %w", err)
 	}
@@ -89,9 +121,23 @@ func (w *Worker) Run(ctx context.Context, pollInterval time.Duration) error {
 		return ErrInvalidPollInterval
 	}
 
+	var wg sync.WaitGroup
+	for range w.concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runLoop(ctx, pollInterval)
+		}()
+	}
+
+	wg.Wait()
+	return nil
+}
+
+func (w *Worker) runLoop(ctx context.Context, pollInterval time.Duration) {
 	for {
 		if ctx.Err() != nil {
-			return nil
+			return
 		}
 
 		err := w.RunOnce(ctx)
@@ -99,14 +145,14 @@ func (w *Worker) Run(ctx context.Context, pollInterval time.Duration) error {
 			continue
 		}
 		if ctx.Err() != nil {
-			return nil
+			return
 		}
 
 		if !errors.Is(err, ErrNoJobAvailable) {
 			w.reportError(err)
 		}
 		if w.wait(ctx, pollInterval) {
-			return nil
+			return
 		}
 	}
 }

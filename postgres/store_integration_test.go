@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"sync"
@@ -187,7 +188,7 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	}
 
 	// Act: claim one job.
-	claimed, err := store.ClaimNext(context.Background())
+	claimed, err := store.ClaimNext(context.Background(), "worker-a")
 
 	// Assert: the older job is processing and has one attempt.
 	if err != nil {
@@ -195,6 +196,10 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	}
 	if claimed.ID != oldest.ID || claimed.Status != dispatchr.StatusProcessing || claimed.Attempts != 1 {
 		t.Fatalf("claimed job %#v, want oldest job processing with one attempt", claimed)
+	}
+
+	if claimed.LockedBy == nil || *claimed.LockedBy != "worker-a" {
+		t.Fatalf("locked by = %v, want worker-a", claimed.LockedBy)
 	}
 }
 
@@ -204,7 +209,7 @@ func TestStoreClaimNextReturnsNoJobAvailable(t *testing.T) {
 	clearJobs(t, pool)
 
 	// Act: claim from an empty queue.
-	_, err := postgres.NewStore(pool).ClaimNext(context.Background())
+	_, err := postgres.NewStore(pool).ClaimNext(context.Background(), "worker-a")
 
 	// Assert: no work is available.
 	if !errors.Is(err, dispatchr.ErrNoJobAvailable) {
@@ -237,15 +242,17 @@ func TestStoreClaimNextDoesNotDoubleClaimJob(t *testing.T) {
 		ready := make(chan struct{}, 2)
 		results := make(chan claimResult, 2)
 		var waitGroup sync.WaitGroup
-		for range 2 {
+		for workerNumber := range 2 {
+			workerID := fmt.Sprintf("worker-%d", workerNumber+1)
+
 			waitGroup.Add(1)
-			go func() {
+			go func(workerID string) {
 				defer waitGroup.Done()
 				ready <- struct{}{}
 				<-start
-				claimed, err := store.ClaimNext(context.Background())
+				claimed, err := store.ClaimNext(context.Background(), workerID)
 				results <- claimResult{job: claimed, err: err}
-			}()
+			}(workerID)
 		}
 
 		// Wait until both claimers are ready, then release them together.
@@ -273,6 +280,113 @@ func TestStoreClaimNextDoesNotDoubleClaimJob(t *testing.T) {
 		if claimedCount != 1 {
 			t.Fatalf("claimed count = %d, want 1", claimedCount)
 		}
+	}
+}
+
+// TestConcurrentWorkersProcessEveryJobOnce exercises the complete claim and
+// execution path under sustained contention. Each worker has its own Worker
+// instance and competes for jobs through PostgreSQL, just as independently
+// deployed worker processes would.
+func TestConcurrentWorkersProcessEveryJobOnce(t *testing.T) {
+	const (
+		jobCount    = 1_000
+		workerCount = 20
+	)
+
+	pool := testPool(t)
+	clearJobs(t, pool)
+	store := postgres.NewStore(pool)
+
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
+	jobIDs := make([]string, 0, jobCount)
+	for jobNumber := range jobCount {
+		jobID := fmt.Sprintf("00000000-0000-0000-0000-%012d", jobNumber+1)
+		jobIDs = append(jobIDs, jobID)
+		if err := store.Create(context.Background(), pendingJob(jobID, createdAt)); err != nil {
+			t.Fatalf("create job %s: %v", jobID, err)
+		}
+	}
+
+	var (
+		handledMu sync.Mutex
+		handled   = make(map[string]int, jobCount)
+	)
+	registry := dispatchr.NewRegistry()
+	if err := registry.Register("send_email", dispatchr.HandlerFunc(func(_ context.Context, job dispatchr.Job) error {
+		handledMu.Lock()
+		handled[job.ID]++
+		handledMu.Unlock()
+		return nil
+	})); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	errs := make(chan error, workerCount)
+	var workers sync.WaitGroup
+	for workerNumber := range workerCount {
+		worker, err := dispatchr.NewWorker(
+			store,
+			registry,
+			dispatchr.WithWorkerID(fmt.Sprintf("contention-worker-%d", workerNumber+1)),
+		)
+		if err != nil {
+			t.Fatalf("create worker %d: %v", workerNumber+1, err)
+		}
+
+		workers.Add(1)
+		go func(worker *dispatchr.Worker) {
+			defer workers.Done()
+			<-start
+			for {
+				err := worker.RunOnce(ctx)
+				switch {
+				case err == nil:
+					continue
+				case errors.Is(err, dispatchr.ErrNoJobAvailable):
+					return
+				default:
+					errs <- err
+					return
+				}
+			}
+		}(worker)
+	}
+	close(start)
+	workers.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("worker processing error: %v", err)
+	}
+	if t.Failed() {
+		return
+	}
+
+	handledMu.Lock()
+	defer handledMu.Unlock()
+	if len(handled) != jobCount {
+		t.Fatalf("handled %d distinct jobs, want %d", len(handled), jobCount)
+	}
+	for _, jobID := range jobIDs {
+		if handled[jobID] != 1 {
+			t.Errorf("job %s handled %d times, want 1", jobID, handled[jobID])
+		}
+	}
+
+	var completed, attemptedOnce, nonCompleted int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT
+			COUNT(*) FILTER (WHERE status = $1),
+			COUNT(*) FILTER (WHERE attempts = 1),
+			COUNT(*) FILTER (WHERE status <> $1)
+		FROM jobs`, dispatchr.StatusCompleted).Scan(&completed, &attemptedOnce, &nonCompleted); err != nil {
+		t.Fatalf("summarize processed jobs: %v", err)
+	}
+	if completed != jobCount || attemptedOnce != jobCount || nonCompleted != 0 {
+		t.Fatalf("completed=%d attempts_once=%d non_completed=%d, want all %d jobs completed after one attempt", completed, attemptedOnce, nonCompleted, jobCount)
 	}
 }
 

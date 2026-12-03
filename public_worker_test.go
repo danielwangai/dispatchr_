@@ -16,7 +16,7 @@ func TestPublicWorkerAPI(t *testing.T) {
 	if err := registry.Register("send_email", dispatchr.HandlerFunc(func(context.Context, dispatchr.Job) error { return nil })); err != nil {
 		t.Fatalf("register handler: %v", err)
 	}
-	worker, err := dispatchr.NewWorker(store, registry)
+	worker, err := dispatchr.NewWorker(store, registry, dispatchr.WithWorkerID("test-worker"))
 	if err != nil {
 		t.Fatalf("create worker: %v", err)
 	}
@@ -41,7 +41,9 @@ func (*externalStore) Create(context.Context, dispatchr.Job) error { return nil 
 func (*externalStore) Get(context.Context, string) (dispatchr.Job, error) {
 	return dispatchr.Job{}, dispatchr.ErrNotFound
 }
-func (s *externalStore) ClaimNext(context.Context) (dispatchr.Job, error) { return s.claimed, nil }
+func (s *externalStore) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
+	return s.claimed, nil
+}
 func (s *externalStore) Complete(_ context.Context, id string) error {
 	s.completedID = id
 	return nil
