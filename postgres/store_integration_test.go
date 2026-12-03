@@ -283,6 +283,113 @@ func TestStoreClaimNextDoesNotDoubleClaimJob(t *testing.T) {
 	}
 }
 
+// TestConcurrentWorkersProcessEveryJobOnce exercises the complete claim and
+// execution path under sustained contention. Each worker has its own Worker
+// instance and competes for jobs through PostgreSQL, just as independently
+// deployed worker processes would.
+func TestConcurrentWorkersProcessEveryJobOnce(t *testing.T) {
+	const (
+		jobCount    = 1_000
+		workerCount = 20
+	)
+
+	pool := testPool(t)
+	clearJobs(t, pool)
+	store := postgres.NewStore(pool)
+
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
+	jobIDs := make([]string, 0, jobCount)
+	for jobNumber := range jobCount {
+		jobID := fmt.Sprintf("00000000-0000-0000-0000-%012d", jobNumber+1)
+		jobIDs = append(jobIDs, jobID)
+		if err := store.Create(context.Background(), pendingJob(jobID, createdAt)); err != nil {
+			t.Fatalf("create job %s: %v", jobID, err)
+		}
+	}
+
+	var (
+		handledMu sync.Mutex
+		handled   = make(map[string]int, jobCount)
+	)
+	registry := dispatchr.NewRegistry()
+	if err := registry.Register("send_email", dispatchr.HandlerFunc(func(_ context.Context, job dispatchr.Job) error {
+		handledMu.Lock()
+		handled[job.ID]++
+		handledMu.Unlock()
+		return nil
+	})); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	errs := make(chan error, workerCount)
+	var workers sync.WaitGroup
+	for workerNumber := range workerCount {
+		worker, err := dispatchr.NewWorker(
+			store,
+			registry,
+			dispatchr.WithWorkerID(fmt.Sprintf("contention-worker-%d", workerNumber+1)),
+		)
+		if err != nil {
+			t.Fatalf("create worker %d: %v", workerNumber+1, err)
+		}
+
+		workers.Add(1)
+		go func(worker *dispatchr.Worker) {
+			defer workers.Done()
+			<-start
+			for {
+				err := worker.RunOnce(ctx)
+				switch {
+				case err == nil:
+					continue
+				case errors.Is(err, dispatchr.ErrNoJobAvailable):
+					return
+				default:
+					errs <- err
+					return
+				}
+			}
+		}(worker)
+	}
+	close(start)
+	workers.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("worker processing error: %v", err)
+	}
+	if t.Failed() {
+		return
+	}
+
+	handledMu.Lock()
+	defer handledMu.Unlock()
+	if len(handled) != jobCount {
+		t.Fatalf("handled %d distinct jobs, want %d", len(handled), jobCount)
+	}
+	for _, jobID := range jobIDs {
+		if handled[jobID] != 1 {
+			t.Errorf("job %s handled %d times, want 1", jobID, handled[jobID])
+		}
+	}
+
+	var completed, attemptedOnce, nonCompleted int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT
+			COUNT(*) FILTER (WHERE status = $1),
+			COUNT(*) FILTER (WHERE attempts = 1),
+			COUNT(*) FILTER (WHERE status <> $1)
+		FROM jobs`, dispatchr.StatusCompleted).Scan(&completed, &attemptedOnce, &nonCompleted); err != nil {
+		t.Fatalf("summarize processed jobs: %v", err)
+	}
+	if completed != jobCount || attemptedOnce != jobCount || nonCompleted != 0 {
+		t.Fatalf("completed=%d attempts_once=%d non_completed=%d, want all %d jobs completed after one attempt", completed, attemptedOnce, nonCompleted, jobCount)
+	}
+}
+
 // TestStoreComplete marks a processing job as completed.
 func TestStoreComplete(t *testing.T) {
 	pool := testPool(t)
