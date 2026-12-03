@@ -52,11 +52,59 @@ func TestStoreCreateAndGet(t *testing.T) {
 		t.Fatalf("got job metadata %#v, want %#v", got, job)
 	}
 	assertJSONEqual(t, got.Payload, job.Payload)
+
+	if got.LockedBy != nil || got.LeaseExpiresAt != nil || got.ClaimToken != nil {
+		t.Fatalf("pending job ownership metadata locked_by=%v lease_expires_at=%v claim_token=%v, want nil", got.LockedBy, got.LeaseExpiresAt, got.ClaimToken)
+	}
+
 	if got.LastError != nil || got.CompletedAt != nil {
 		t.Fatalf("got nullable fields last_error=%v completed_at=%v, want nil", got.LastError, got.CompletedAt)
 	}
 	if !got.CreatedAt.Equal(job.CreatedAt) || !got.UpdatedAt.Equal(job.UpdatedAt) {
 		t.Fatalf("got timestamps created_at=%s updated_at=%s, want %s", got.CreatedAt, got.UpdatedAt, job.CreatedAt)
+	}
+}
+
+// TestStoreCreateAndGetLeaseMetadata verifies storage only. It simulates the
+// processing state that ClaimNext will create in Phase 3; this test does not
+// claim, renew, expire, or recover a job.
+func TestStoreCreateAndGetLeaseMetadata(t *testing.T) {
+	pool := testPool(t)
+	clearJobs(t, pool)
+
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
+	leaseExpiresAt := createdAt.Add(30 * time.Second)
+	lockedBy := "worker-a"
+	claimToken := "00000000-0000-0000-0000-000000000099"
+
+	job := processingJob("00000000-0000-0000-0000-000000000012", createdAt)
+	job.LockedBy = &lockedBy
+	job.LeaseExpiresAt = &leaseExpiresAt
+	job.ClaimToken = &claimToken
+
+	store := postgres.NewStore(pool)
+	if err := store.Create(context.Background(), job); err != nil {
+		t.Fatalf("create job with lease metadata: %v", err)
+	}
+
+	got, err := store.Get(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("get job with lease metadata: %v", err)
+	}
+
+	if got.LockedBy == nil || *got.LockedBy != lockedBy {
+		t.Fatalf("locked_by = %v, want %q", got.LockedBy, lockedBy)
+	}
+	if got.LeaseExpiresAt == nil || !got.LeaseExpiresAt.Equal(leaseExpiresAt) {
+		t.Fatalf(
+			"lease_expires_at = %v, want %s",
+			got.LeaseExpiresAt,
+			leaseExpiresAt,
+		)
+	}
+
+	if got.ClaimToken == nil || *got.ClaimToken != claimToken {
+		t.Fatalf("claim_token = %v, want %q", got.ClaimToken, claimToken)
 	}
 }
 

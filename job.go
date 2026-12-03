@@ -22,11 +22,13 @@ type Job struct {
 	Payload json.RawMessage
 	Status  Status
 	// for pending job value is nil and has value after a worker claims it(status hits processing)
-	LockedBy    *string
-	Attempts    int
-	MaxAttempts int
-	LastError   *string
-	CompletedAt *time.Time
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	LockedBy       *string
+	LeaseExpiresAt *time.Time
+	ClaimToken     *string
+	Attempts       int
+	MaxAttempts    int
+	LastError      *string
+	CompletedAt    *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }

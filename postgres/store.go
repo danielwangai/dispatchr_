@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const jobColumns = `id, type, payload, status, locked_by, attempts, max_attempts, last_error, completed_at, created_at, updated_at`
+const jobColumns = `id, type, payload, status, locked_by, lease_expires_at, claim_token, attempts, max_attempts, last_error, completed_at, created_at, updated_at`
 
 // Store persists jobs in PostgreSQL.
 type Store struct {
@@ -29,9 +29,9 @@ func NewStore(pool *pgxpool.Pool) *Store {
 func (s *Store) Create(ctx context.Context, job dispatchr.Job) error {
 	const query = `
 		INSERT INTO jobs (` + jobColumns + `)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
 
-	_, err := s.pool.Exec(ctx, query, job.ID, job.Type, job.Payload, job.Status, job.LockedBy,
+	_, err := s.pool.Exec(ctx, query, job.ID, job.Type, job.Payload, job.Status, job.LockedBy, job.LeaseExpiresAt, job.ClaimToken,
 		job.Attempts, job.MaxAttempts, job.LastError, job.CompletedAt, job.CreatedAt, job.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create job: %w", err)
@@ -73,7 +73,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, 
 			updated_at = NOW()
 		FROM next_job
 		WHERE jobs.id = next_job.id
-		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.locked_by, jobs.attempts,
+		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.locked_by, jobs.lease_expires_at, jobs.claim_token, jobs.attempts,
 			jobs.max_attempts, jobs.last_error, jobs.completed_at, jobs.created_at, jobs.updated_at`
 
 	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing, workerID))
@@ -138,7 +138,7 @@ func scanJob(row pgx.Row) (dispatchr.Job, error) {
 		payload []byte
 		status  string
 	)
-	err := row.Scan(&job.ID, &job.Type, &payload, &status, &job.LockedBy, &job.Attempts,
+	err := row.Scan(&job.ID, &job.Type, &payload, &status, &job.LockedBy, &job.LeaseExpiresAt, &job.ClaimToken, &job.Attempts,
 		&job.MaxAttempts, &job.LastError, &job.CompletedAt, &job.CreatedAt, &job.UpdatedAt)
 	if err != nil {
 		return dispatchr.Job{}, err
