@@ -131,8 +131,8 @@ type loggingStore struct {
 	logger logging.Logger
 }
 
-func (s loggingStore) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
-	job, err := s.Store.ClaimNext(ctx, workerID)
+func (s loggingStore) ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (dispatchr.Job, error) {
+	job, err := s.Store.ClaimNext(ctx, workerID, leaseDuration)
 	switch {
 	case err == nil:
 		// worker successfully claimed one job

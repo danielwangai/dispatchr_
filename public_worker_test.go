@@ -3,6 +3,7 @@ package dispatchr_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/danielwangai/dispatchr"
 )
@@ -41,7 +42,7 @@ func (*externalStore) Create(context.Context, dispatchr.Job) error { return nil 
 func (*externalStore) Get(context.Context, string) (dispatchr.Job, error) {
 	return dispatchr.Job{}, dispatchr.ErrNotFound
 }
-func (s *externalStore) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
+func (s *externalStore) ClaimNext(ctx context.Context, workerID string, _ time.Duration) (dispatchr.Job, error) {
 	return s.claimed, nil
 }
 func (s *externalStore) Complete(_ context.Context, id string) error {

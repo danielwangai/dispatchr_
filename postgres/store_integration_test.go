@@ -236,7 +236,7 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	}
 
 	// Act: claim one job.
-	claimed, err := store.ClaimNext(context.Background(), "worker-a")
+	claimed, err := store.ClaimNext(context.Background(), "worker-a", 30*time.Second)
 
 	// Assert: the older job is processing and has one attempt.
 	if err != nil {
@@ -249,6 +249,32 @@ func TestStoreClaimNextClaimsOldestPendingJob(t *testing.T) {
 	if claimed.LockedBy == nil || *claimed.LockedBy != "worker-a" {
 		t.Fatalf("locked by = %v, want worker-a", claimed.LockedBy)
 	}
+
+	if claimed.LeaseExpiresAt == nil || !claimed.LeaseExpiresAt.After(now) {
+		t.Fatalf("lease_expires_at = %v, want a future time", claimed.LeaseExpiresAt)
+	}
+
+	if claimed.ClaimToken == nil || *claimed.ClaimToken == "" {
+		t.Fatal("claim_token is nil or empty, want a fresh claim token")
+	}
+
+	persisted, err := store.Get(context.Background(), claimed.ID)
+	if err != nil {
+		t.Fatalf("get claimed job: %v", err)
+	}
+
+	if persisted.ClaimToken == nil || *persisted.ClaimToken != *claimed.ClaimToken {
+		t.Fatalf("persisted claim_token = %v, want %q", persisted.ClaimToken, *claimed.ClaimToken)
+	}
+
+	if persisted.LeaseExpiresAt == nil ||
+		!persisted.LeaseExpiresAt.Equal(*claimed.LeaseExpiresAt) {
+		t.Fatalf(
+			"persisted lease_expires_at = %v, want %s",
+			persisted.LeaseExpiresAt,
+			*claimed.LeaseExpiresAt,
+		)
+	}
 }
 
 // TestStoreClaimNextReturnsNoJobAvailable verifies empty queues return the expected error.
@@ -257,7 +283,7 @@ func TestStoreClaimNextReturnsNoJobAvailable(t *testing.T) {
 	clearJobs(t, pool)
 
 	// Act: claim from an empty queue.
-	_, err := postgres.NewStore(pool).ClaimNext(context.Background(), "worker-a")
+	_, err := postgres.NewStore(pool).ClaimNext(context.Background(), "worker-a", 30*time.Second)
 
 	// Assert: no work is available.
 	if !errors.Is(err, dispatchr.ErrNoJobAvailable) {
@@ -298,7 +324,7 @@ func TestStoreClaimNextDoesNotDoubleClaimJob(t *testing.T) {
 				defer waitGroup.Done()
 				ready <- struct{}{}
 				<-start
-				claimed, err := store.ClaimNext(context.Background(), workerID)
+				claimed, err := store.ClaimNext(context.Background(), workerID, 30*time.Second)
 				results <- claimResult{job: claimed, err: err}
 			}(workerID)
 		}
@@ -522,6 +548,83 @@ func TestStoreCompletionTransitionsRejectPendingJobs(t *testing.T) {
 	}
 	if got.Status != dispatchr.StatusPending || got.LastError != nil || got.CompletedAt != nil {
 		t.Fatalf("pending job %#v was unexpectedly changed", got)
+	}
+}
+
+func TestStoreClaimNextReclaimsExpiredLease(t *testing.T) {
+	pool := testPool(t)
+	clearJobs(t, pool)
+	store := postgres.NewStore(pool)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiredAt := now.Add(-time.Minute)
+	oldWorkerId := "crashed-worker"
+	oldClaimToken := "00000000-0000-0000-0000-000000000021"
+
+	job := processingJob("00000000-0000-0000-0000-000000000021", now.Add(-2*time.Minute))
+	job.LockedBy = &oldWorkerId
+	job.LeaseExpiresAt = &expiredAt
+	job.ClaimToken = &oldClaimToken
+
+	if err := store.Create(context.Background(), job); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	recoveryWorkerID := "recovery-worker"
+	claimed, err := store.ClaimNext(context.Background(), recoveryWorkerID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("reclaim expired job: %v", err)
+	}
+
+	if claimed.ID != job.ID {
+		t.Fatalf("got(claimed job id)=%q, want %q", claimed.ID, job.ID)
+	}
+	if claimed.LockedBy == nil || *claimed.LockedBy != recoveryWorkerID {
+		t.Fatalf("got(locked by)=%v, want %v", claimed.LockedBy, recoveryWorkerID)
+	}
+	if claimed.Attempts != 2 {
+		t.Fatalf("got(attempts)=%d, want 2", claimed.Attempts)
+	}
+	if claimed.LeaseExpiresAt == nil || !claimed.LeaseExpiresAt.After(now) {
+		t.Fatalf("lease_expires_at = %v, want a future time", claimed.LeaseExpiresAt)
+	}
+	if claimed.ClaimToken == nil || *claimed.ClaimToken == oldClaimToken {
+		t.Fatalf(
+			"claim_token = %v, want a new token different from %q",
+			claimed.ClaimToken,
+			oldClaimToken,
+		)
+	}
+}
+
+func TestStoreClaimNextDoesNotClaimJobWithActiveLease(t *testing.T) {
+	pool := testPool(t)
+	clearJobs(t, pool)
+	store := postgres.NewStore(pool)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiredAt := now.Add(30 * time.Second)
+	workerID := "active-worker"
+	claimToken := "00000000-0000-0000-0000-0000000000ba"
+
+	job := processingJob("00000000-0000-0000-0000-0000000000ba", now)
+	job.LockedBy = &workerID
+	job.ClaimToken = &claimToken
+	job.LeaseExpiresAt = &expiredAt
+
+	if err := store.Create(context.Background(), job); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	secondWorkerID := "second-worker"
+	_, err := store.ClaimNext(context.Background(), secondWorkerID, 30*time.Second)
+
+	// No job should be available to run
+	if !errors.Is(err, dispatchr.ErrNoJobAvailable) {
+		t.Fatalf(
+			"claim next error = %v, want dispatchr.ErrNoJobAvailable",
+			err,
+		)
 	}
 }
 

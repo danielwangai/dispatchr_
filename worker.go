@@ -19,16 +19,21 @@ var (
 	ErrWorkerIDRequired = errors.New("worker id is required")
 	// ErrInvalidConcurrency indicate that a worker has set a wrong concurrency of zero
 	ErrInvalidConcurrency = errors.New("worker concurrency must be greater than zero")
+	// ErrInvalidLeaseDuration indicates that a worker has set a lease value <= 1
+	ErrInvalidLeaseDuration = errors.New("worker lease duration must be greater than zero")
 )
+
+const defaultLeaseDuration = 30 * time.Second
 
 // Worker claims jobs from a Store and processes them with registered handlers.
 type Worker struct {
-	store       Store
-	registry    *Registry
-	id          string
-	concurrency int
-	reportError func(error)
-	wait        func(context.Context, time.Duration) bool
+	store         Store
+	registry      *Registry
+	id            string
+	concurrency   int
+	leaseDuration time.Duration
+	reportError   func(error)
+	wait          func(context.Context, time.Duration) bool
 }
 
 // WorkerOption configures a Worker.
@@ -58,6 +63,14 @@ func WithConcurrency(limit int) WorkerOption {
 	}
 }
 
+// WithLeaseDuration sets how long a claimed job remains owned before it may
+// be recovered by another worker.
+func WithLeaseDuration(duration time.Duration) WorkerOption {
+	return func(worker *Worker) {
+		worker.leaseDuration = duration
+	}
+}
+
 // NewWorker creates a worker with a Store and handler Registry.
 func NewWorker(store Store, registry *Registry, options ...WorkerOption) (*Worker, error) {
 	if store == nil {
@@ -68,11 +81,12 @@ func NewWorker(store Store, registry *Registry, options ...WorkerOption) (*Worke
 	}
 
 	worker := &Worker{
-		store:       store,
-		registry:    registry,
-		concurrency: 1,
-		reportError: func(error) {},
-		wait:        waitForNextPoll,
+		store:         store,
+		registry:      registry,
+		concurrency:   1,
+		leaseDuration: defaultLeaseDuration,
+		reportError:   func(error) {},
+		wait:          waitForNextPoll,
 	}
 
 	for _, option := range options {
@@ -87,13 +101,16 @@ func NewWorker(store Store, registry *Registry, options ...WorkerOption) (*Worke
 		return nil, ErrInvalidConcurrency
 	}
 
+	if worker.leaseDuration <= 0 {
+		return nil, ErrInvalidLeaseDuration
+	}
 	return worker, nil
 }
 
 // RunOnce claims and processes one job. Handler failures are persisted as failed
 // jobs; only claim and state-transition failures are returned to the caller.
 func (w *Worker) RunOnce(ctx context.Context) error {
-	job, err := w.store.ClaimNext(ctx, w.id)
+	job, err := w.store.ClaimNext(ctx, w.id, w.leaseDuration)
 	if err != nil {
 		return fmt.Errorf("claim next job: %w", err)
 	}

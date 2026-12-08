@@ -100,6 +100,29 @@ func TestNewWorkerValidatesDependencies(t *testing.T) {
 	if _, err := NewWorker(store, registry, WithWorkerID("test-worker"), WithConcurrency(-1)); !errors.Is(err, ErrInvalidConcurrency) {
 		t.Fatalf("negative concurrency error = %v, want ErrInvalidConcurrency", err)
 	}
+	if _, err := NewWorker(
+		store,
+		registry,
+		WithWorkerID("test-worker"),
+		WithLeaseDuration(0),
+	); !errors.Is(err, ErrInvalidLeaseDuration) {
+		t.Fatalf(
+			"zero lease duration error = %v, want ErrInvalidLeaseDuration",
+			err,
+		)
+	}
+
+	if _, err := NewWorker(
+		store,
+		registry,
+		WithWorkerID("test-worker"),
+		WithLeaseDuration(-time.Second),
+	); !errors.Is(err, ErrInvalidLeaseDuration) {
+		t.Fatalf(
+			"negative lease duration error = %v, want ErrInvalidLeaseDuration",
+			err,
+		)
+	}
 }
 
 func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
@@ -229,7 +252,7 @@ func (*fakeStore) Create(context.Context, Job) error { return nil }
 func (*fakeStore) Get(context.Context, string) (Job, error) {
 	return Job{}, ErrNotFound
 }
-func (s *fakeStore) ClaimNext(ctx context.Context, workerID string) (Job, error) {
+func (s *fakeStore) ClaimNext(ctx context.Context, workerID string, _ time.Duration) (Job, error) {
 	s.claimedBy = workerID
 
 	if s.claimFunc != nil {
@@ -260,7 +283,7 @@ func (*queueStore) Get(context.Context, string) (Job, error) {
 }
 
 // ClaimNext gives each caller one distinct queued job.
-func (s *queueStore) ClaimNext(context.Context, string) (Job, error) {
+func (s *queueStore) ClaimNext(context.Context, string, time.Duration) (Job, error) {
 	// Lock before inspecting/removing a job so two slots cannot receive the
 	// same item from this in-memory test queue.
 	s.mu.Lock()

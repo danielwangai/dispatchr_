@@ -3,6 +3,7 @@ package dispatchr
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 var (
@@ -19,7 +20,7 @@ var (
 type Store interface {
 	Create(ctx context.Context, job Job) error
 	Get(ctx context.Context, id string) (Job, error)
-	ClaimNext(ctx context.Context, workerID string) (Job, error)
+	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (Job, error)
 	Complete(ctx context.Context, id string) error
 	Fail(ctx context.Context, id, reason string) error
 }

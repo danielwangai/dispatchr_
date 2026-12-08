@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/danielwangai/dispatchr"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -53,15 +55,27 @@ func (s *Store) Get(ctx context.Context, id string) (dispatchr.Job, error) {
 	return job, nil
 }
 
-// ClaimNext atomically assigns the oldest eligible pending job to a worker.
-// It prevents concurrent workers from receiving the same job and ensures that job is assigned
-// to a known worker
-func (s *Store) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
+// ClaimNext atomically assigns an eligible job to a worker.
+//
+// A job is eligible when it is pending or when its current processing lease
+// has expired. Every successful claim receives a new owner, lease expiry, and
+// claim token.
+func (s *Store) ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (dispatchr.Job, error) {
+	if leaseDuration <= 0 {
+		return dispatchr.Job{}, dispatchr.ErrInvalidLeaseDuration
+	}
+
+	claimToken := uuid.NewString()
+	leaseMicroseconds := leaseDuration.Microseconds()
+
 	const query = `
 		WITH next_job AS (
 			SELECT id
 			FROM jobs
-			WHERE status = $1 AND attempts < max_attempts
+			WHERE (
+				status = $1 OR (status = $2 AND lease_expires_at <= NOW())
+			)
+			AND attempts < max_attempts
 			ORDER BY created_at, id
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -70,13 +84,19 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, 
 		SET status = $2,
 			attempts = jobs.attempts + 1,
 			locked_by = $3,
+			lease_expires_at = NOW() + (
+				$4::bigint * INTERVAL '1 microsecond'
+			),
+			claim_token = $5,
 			updated_at = NOW()
 		FROM next_job
 		WHERE jobs.id = next_job.id
-		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status, jobs.locked_by, jobs.lease_expires_at, jobs.claim_token, jobs.attempts,
-			jobs.max_attempts, jobs.last_error, jobs.completed_at, jobs.created_at, jobs.updated_at`
+		RETURNING jobs.id, jobs.type, jobs.payload, jobs.status,
+                        jobs.locked_by, jobs.lease_expires_at, jobs.claim_token,
+                        jobs.attempts, jobs.max_attempts, jobs.last_error,
+                        jobs.completed_at, jobs.created_at, jobs.updated_at`
 
-	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing, workerID))
+	job, err := scanJob(s.pool.QueryRow(ctx, query, dispatchr.StatusPending, dispatchr.StatusProcessing, workerID, leaseMicroseconds, claimToken))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatchr.Job{}, dispatchr.ErrNoJobAvailable
 	}
