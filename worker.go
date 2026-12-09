@@ -115,6 +115,9 @@ func (w *Worker) RunOnce(ctx context.Context) error {
 		return fmt.Errorf("claim next job: %w", err)
 	}
 
+	if job.ClaimToken == nil || *job.ClaimToken == "" {
+		return fmt.Errorf("claimed job %s has no claim token", job.ID)
+	}
 	handler, err := w.registry.HandlerFor(job.Type)
 	if err != nil {
 		return w.recordFailure(ctx, job, fmt.Errorf("find handler for job type %q: %w", job.Type, err))
@@ -124,7 +127,7 @@ func (w *Worker) RunOnce(ctx context.Context) error {
 		return w.recordFailure(ctx, job, fmt.Errorf("run handler for job type %q: %w", job.Type, err))
 	}
 
-	if err := w.store.Complete(ctx, job.ID); err != nil {
+	if err := w.store.Complete(ctx, job.ID, *job.ClaimToken); err != nil {
 		return fmt.Errorf("complete job %s: %w", job.ID, err)
 	}
 	return nil
@@ -175,7 +178,10 @@ func (w *Worker) runLoop(ctx context.Context, pollInterval time.Duration) {
 }
 
 func (w *Worker) recordFailure(ctx context.Context, job Job, cause error) error {
-	if err := w.store.Fail(ctx, job.ID, cause.Error()); err != nil {
+	if job.ClaimToken == nil || *job.ClaimToken == "" {
+		return fmt.Errorf("claimed job %s has no claim token", job.ID)
+	}
+	if err := w.store.Fail(ctx, job.ID, *job.ClaimToken, cause.Error()); err != nil {
 		return fmt.Errorf("fail job %s after execution error: %w", job.ID, err)
 	}
 	return nil

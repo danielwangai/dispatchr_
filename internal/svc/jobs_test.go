@@ -110,7 +110,7 @@ func (s *fakeStore) Get(_ context.Context, id string) (dispatchr.Job, error) {
 func (*fakeStore) ClaimNext(ctx context.Context, workerID string, duration time.Duration) (dispatchr.Job, error) {
 	return dispatchr.Job{}, dispatchr.ErrNoJobAvailable
 }
-func (*fakeStore) Complete(context.Context, string) error     { return nil }
-func (*fakeStore) Fail(context.Context, string, string) error { return nil }
+func (*fakeStore) Complete(context.Context, string, string) error     { return nil }
+func (*fakeStore) Fail(context.Context, string, string, string) error { return nil }
 
 var _ dispatchr.Store = (*fakeStore)(nil)

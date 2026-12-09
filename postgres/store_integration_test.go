@@ -471,13 +471,15 @@ func TestStoreComplete(t *testing.T) {
 	store := postgres.NewStore(pool)
 
 	// Arrange a job already claimed by a worker.
+	claimToken := "00000000-0000-0000-0000-0000000000a1"
 	job := processingJob("00000000-0000-0000-0000-000000000009", time.Now().UTC().Truncate(time.Microsecond))
+	job.ClaimToken = &claimToken
 	if err := store.Create(context.Background(), job); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
 
 	// Act: record successful execution.
-	if err := store.Complete(context.Background(), job.ID); err != nil {
+	if err := store.Complete(context.Background(), job.ID, claimToken); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 
@@ -498,14 +500,16 @@ func TestStoreFail(t *testing.T) {
 	store := postgres.NewStore(pool)
 
 	// Arrange a job already claimed by a worker.
+	claimToken := "00000000-0000-0000-0000-0000000000a2"
 	job := processingJob("00000000-0000-0000-0000-000000000010", time.Now().UTC().Truncate(time.Microsecond))
+	job.ClaimToken = &claimToken
 	if err := store.Create(context.Background(), job); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
 
 	// Act: record a handler failure.
 	const reason = "email provider returned 503"
-	if err := store.Fail(context.Background(), job.ID, reason); err != nil {
+	if err := store.Fail(context.Background(), job.ID, claimToken, reason); err != nil {
 		t.Fatalf("fail job: %v", err)
 	}
 
@@ -532,8 +536,9 @@ func TestStoreCompletionTransitionsRejectPendingJobs(t *testing.T) {
 	}
 
 	// Act: attempt both terminal transitions without first claiming the job.
-	completionErr := store.Complete(context.Background(), job.ID)
-	failErr := store.Fail(context.Background(), job.ID, "should not be saved")
+	const claimToken = "00000000-0000-0000-0000-0000000000f1"
+	completionErr := store.Complete(context.Background(), job.ID, claimToken)
+	failErr := store.Fail(context.Background(), job.ID, claimToken, "should not be saved")
 
 	// Assert: both transitions are rejected and the job remains pending.
 	if !errors.Is(completionErr, dispatchr.ErrInvalidState) {

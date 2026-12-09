@@ -107,47 +107,61 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, leaseDuration ti
 }
 
 // Complete marks a processing job as completed and records its completion time.
-func (s *Store) Complete(ctx context.Context, id string) error {
+func (s *Store) Complete(ctx context.Context, id, claimToken string) error {
 	const query = `
 		UPDATE jobs
-		SET status = $2, last_error = NULL, completed_at = NOW(), updated_at = NOW()
-		WHERE id = $1 AND status = $3`
+		SET status = $2, last_error = NULL, completed_at = NOW(), locked_by = NULL, lease_expires_at = NULL, claim_token=NULL, updated_at = NOW()
+		WHERE id = $1 AND status = $3 AND claim_token = $4`
 
-	tag, err := s.pool.Exec(ctx, query, id, dispatchr.StatusCompleted, dispatchr.StatusProcessing)
+	tag, err := s.pool.Exec(ctx, query, id, dispatchr.StatusCompleted, dispatchr.StatusProcessing, claimToken)
 	if err != nil {
 		return fmt.Errorf("complete job: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return s.classifyProcessingError(ctx, id)
+		return s.classifyProcessingError(ctx, id, claimToken)
 	}
 	return nil
 }
 
 // Fail marks a processing job as failed and records the failure reason.
-func (s *Store) Fail(ctx context.Context, id, reason string) error {
+func (s *Store) Fail(ctx context.Context, id, claimToken, reason string) error {
 	const query = `
 		UPDATE jobs
-		SET status = $2, last_error = $3, completed_at = NOW(), updated_at = NOW()
-		WHERE id = $1 AND status = $4`
+		SET status = $2, last_error = $3, completed_at = NOW(), locked_by = NULL, lease_expires_at = NULL, claim_token = NULL, updated_at = NOW()
+		WHERE id = $1 AND status = $4 AND claim_token = $5`
 
-	tag, err := s.pool.Exec(ctx, query, id, dispatchr.StatusFailed, reason, dispatchr.StatusProcessing)
+	tag, err := s.pool.Exec(ctx, query, id, dispatchr.StatusFailed, reason, dispatchr.StatusProcessing, claimToken)
 	if err != nil {
 		return fmt.Errorf("fail job: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return s.classifyProcessingError(ctx, id)
+		return s.classifyProcessingError(ctx, id, claimToken)
 	}
 	return nil
 }
 
-func (s *Store) classifyProcessingError(ctx context.Context, id string) error {
-	var status dispatchr.Status
-	err := s.pool.QueryRow(ctx, "SELECT status FROM jobs WHERE id = $1", id).Scan(&status)
+func (s *Store) classifyProcessingError(ctx context.Context, id, claimToken string) error {
+	var (
+		status       dispatchr.Status
+		currentToken *string
+	)
+	err := s.pool.QueryRow(ctx, "SELECT status, claim_token FROM jobs WHERE id = $1", id).Scan(&status, &currentToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: %s", dispatchr.ErrNotFound, id)
 	}
 	if err != nil {
-		return fmt.Errorf("get job state: %w", err)
+		return fmt.Errorf("get job claim state: %w", err)
+	}
+	if status != dispatchr.StatusProcessing {
+		return fmt.Errorf(
+			"%w: job %s is %s",
+			dispatchr.ErrInvalidState,
+			id,
+			status,
+		)
+	}
+	if currentToken == nil || *currentToken != claimToken {
+		return fmt.Errorf("%w: job %s", dispatchr.ErrStaleClaim, id)
 	}
 	return fmt.Errorf("%w: job %s is %s", dispatchr.ErrInvalidState, id, status)
 }

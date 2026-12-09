@@ -13,6 +13,9 @@ var (
 	ErrNoJobAvailable = errors.New("no job available")
 	// ErrInvalidState indicates that a job cannot make the requested transition.
 	ErrInvalidState = errors.New("invalid job state")
+	// ErrStaleClaim indicates that a worker no longer owns the job claim it is
+	// attempting to transition.
+	ErrStaleClaim = errors.New("stale job claim")
 )
 
 // Store persists jobs and coordinates their lifecycle transitions.
@@ -21,6 +24,6 @@ type Store interface {
 	Create(ctx context.Context, job Job) error
 	Get(ctx context.Context, id string) (Job, error)
 	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (Job, error)
-	Complete(ctx context.Context, id string) error
-	Fail(ctx context.Context, id, reason string) error
+	Complete(ctx context.Context, id, claimToken string) error
+	Fail(ctx context.Context, id, claimToken, reason string) error
 }

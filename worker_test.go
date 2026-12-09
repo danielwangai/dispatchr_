@@ -11,7 +11,7 @@ import (
 
 func TestWorkerRunOnceCompletesHandledJob(t *testing.T) {
 	// Arrange a processing job and a handler that completes successfully.
-	store := &fakeStore{claimedJob: Job{ID: "job-123", Type: "send_email", Status: StatusProcessing}}
+	store := &fakeStore{claimedJob: Job{ID: "job-123", Type: "send_email", Status: StatusProcessing, ClaimToken: claimToken("token-1")}}
 	registry := NewRegistry()
 	if err := registry.Register("send_email", HandlerFunc(func(context.Context, Job) error { return nil })); err != nil {
 		t.Fatalf("register handler: %v", err)
@@ -32,7 +32,7 @@ func TestWorkerRunOnceCompletesHandledJob(t *testing.T) {
 
 func TestWorkerRunOnceRecordsHandlerFailure(t *testing.T) {
 	// Arrange a handler that returns an application error.
-	store := &fakeStore{claimedJob: Job{ID: "job-123", Type: "send_email", Status: StatusProcessing}}
+	store := &fakeStore{claimedJob: Job{ID: "job-123", Type: "send_email", Status: StatusProcessing, ClaimToken: claimToken("token-2")}}
 	registry := NewRegistry()
 	_ = registry.Register("send_email", HandlerFunc(func(context.Context, Job) error { return errors.New("provider unavailable") }))
 	worker, err := NewWorker(store, registry, WithWorkerID("test-worker"))
@@ -132,9 +132,9 @@ func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
 	// list 3 jobs: the third helps prove it waits for a free slot
 	store := &queueStore{
 		jobs: []Job{
-			{ID: "job-1", Type: "send_email", Status: StatusProcessing},
-			{ID: "job-2", Type: "send_email", Status: StatusProcessing},
-			{ID: "job-3", Type: "send_email", Status: StatusProcessing},
+			{ID: "job-1", Type: "send_email", Status: StatusProcessing, ClaimToken: claimToken("token-3")},
+			{ID: "job-2", Type: "send_email", Status: StatusProcessing, ClaimToken: claimToken("token-4")},
+			{ID: "job-3", Type: "send_email", Status: StatusProcessing, ClaimToken: claimToken("token-5")},
 		},
 	}
 
@@ -234,13 +234,15 @@ func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
 }
 
 type fakeStore struct {
-	claimedJob    Job
-	claimErr      error
-	claimFunc     func(context.Context) (Job, error)
-	claimedBy     string
-	completedID   string
-	failedID      string
-	failureReason string
+	claimedJob     Job
+	claimErr       error
+	claimFunc      func(context.Context) (Job, error)
+	claimedBy      string
+	completedID    string
+	failedID       string
+	failureReason  string
+	completedToken string
+	failedToken    string
 }
 
 type queueStore struct {
@@ -260,12 +262,14 @@ func (s *fakeStore) ClaimNext(ctx context.Context, workerID string, _ time.Durat
 	}
 	return s.claimedJob, s.claimErr
 }
-func (s *fakeStore) Complete(_ context.Context, id string) error {
+func (s *fakeStore) Complete(_ context.Context, id, claimToken string) error {
 	s.completedID = id
+	s.completedToken = claimToken
 	return nil
 }
-func (s *fakeStore) Fail(_ context.Context, id, reason string) error {
+func (s *fakeStore) Fail(_ context.Context, id, claimToken, reason string) error {
 	s.failedID = id
+	s.failedToken = claimToken
 	s.failureReason = reason
 	return nil
 }
@@ -301,14 +305,17 @@ func (s *queueStore) ClaimNext(context.Context, string, time.Duration) (Job, err
 }
 
 // Complete is intentionally a no-op: this test measures handler concurrency.
-func (*queueStore) Complete(context.Context, string) error {
+func (*queueStore) Complete(context.Context, string, string) error {
 	return nil
 }
 
 // Fail is intentionally a no-op: the test handler always succeeds.
-func (*queueStore) Fail(context.Context, string, string) error {
+func (*queueStore) Fail(context.Context, string, string, string) error {
 	return nil
 }
 
 // Compile-time check that queueStore implements the public Store contract.
 var _ Store = (*queueStore)(nil)
+
+// claimToken returns a pointer to token for claimed-job test fixtures.
+func claimToken(token string) *string { return &token }
