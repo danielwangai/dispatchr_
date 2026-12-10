@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -151,7 +152,7 @@ func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
 		handlerMu.Lock()
 		activeHandlers++
 
-		if activeHandlers < maxActiveHandlers {
+		if activeHandlers > maxActiveHandlers {
 			maxActiveHandlers = activeHandlers
 		}
 		handlerMu.Unlock()
@@ -233,6 +234,295 @@ func TestWorkerRunRespectsConcurrencyLimit(t *testing.T) {
 	}
 }
 
+// ---- Heartbeat tests ----
+//
+// The heartbeat is the lease renewal that runs while a handler works. These
+// tests use fakeStore (at the bottom of this file) instead of a database, so
+// each one can decide what RenewLease returns and then check what the worker did.
+
+// testLease is short so tests are fast. The heartbeat ticks every testLease/3.
+const testLease = 150 * time.Millisecond
+
+// newHeartbeatWorker returns a worker whose store will hand it one job, "job-1",
+// to be run by the given handler.
+func newHeartbeatWorker(t *testing.T, store *fakeStore, handler HandlerFunc, options ...WorkerOption) *Worker {
+	t.Helper()
+	store.claimedJob = Job{ID: "job-1", Type: "work", Status: StatusProcessing, ClaimToken: claimToken("token-1")}
+
+	registry := NewRegistry()
+	if err := registry.Register("work", handler); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+	options = append([]WorkerOption{WithWorkerID("test-worker"), WithLeaseDuration(testLease)}, options...)
+	worker, err := NewWorker(store, registry, options...)
+	if err != nil {
+		t.Fatalf("create worker: %v", err)
+	}
+	return worker
+}
+
+// waitForCancel is a handler that works until it is told to stop. The timeout
+// only exists so that a broken heartbeat fails the test instead of hanging it.
+func waitForCancel(ctx context.Context, _ Job) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+		return errors.New("handler was never cancelled")
+	}
+}
+
+// assertNothingRecorded checks that no outcome was written for the job. This is
+// required after losing a lease: the job may belong to another worker.
+func assertNothingRecorded(t *testing.T, store *fakeStore) {
+	t.Helper()
+	if store.completedID != "" || store.failedID != "" {
+		t.Fatalf("completed=%q failed=%q, want no outcome recorded", store.completedID, store.failedID)
+	}
+}
+
+// A job that runs longer than its lease is kept alive and still completes.
+func TestHeartbeatRenewsLongJobThenCompletes(t *testing.T) {
+	renewed := make(chan struct{}, 100)
+	store := &fakeStore{renewFunc: func() error {
+		renewed <- struct{}{}
+		return nil
+	}}
+	// Rather than sleeping, the handler waits to see four renewals. Four ticks
+	// of lease/3 is longer than one whole lease.
+	worker := newHeartbeatWorker(t, store, func(context.Context, Job) error {
+		for range 4 {
+			select {
+			case <-renewed:
+			case <-time.After(2 * time.Second):
+				return errors.New("no heartbeat")
+			}
+		}
+		return nil
+	})
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+	if store.completedID != "job-1" || store.completedToken != "token-1" || store.failedID != "" {
+		t.Fatalf("completed=%q token=%q failed=%q", store.completedID, store.completedToken, store.failedID)
+	}
+}
+
+// The heartbeat goroutine must not outlive its job.
+func TestHeartbeatStopsWhenHandlerReturns(t *testing.T) {
+	store := &fakeStore{}
+	worker := newHeartbeatWorker(t, store, func(context.Context, Job) error { return nil })
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+
+	before := store.renewals.Load()
+	time.Sleep(testLease) // enough time for about three more ticks
+	if after := store.renewals.Load(); after != before {
+		t.Fatalf("renewals went from %d to %d after the job finished", before, after)
+	}
+}
+
+// Complete must wait for a renewal that is already in progress. This is why
+// runWithHeartbeat waits on renewalDone.
+func TestHeartbeatFinishesInFlightRenewalBeforeComplete(t *testing.T) {
+	started := make(chan struct{}, 100)
+	// finished is written by the heartbeat and read by Complete. It is safe only
+	// if the worker really waits, so the race detector checks this too.
+	finished := false
+	store := &fakeStore{
+		renewFunc: func() error {
+			started <- struct{}{}
+			time.Sleep(100 * time.Millisecond) // a slow database
+			finished = true
+			return nil
+		},
+	}
+	store.completeFunc = func() error {
+		if !finished {
+			t.Error("Complete was called while a renewal was still running")
+		}
+		return nil
+	}
+	// Return while the renewal is in the middle of running.
+	worker := newHeartbeatWorker(t, store, func(context.Context, Job) error {
+		<-started
+		return nil
+	})
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+}
+
+// When the store says the job is no longer ours, the handler is cancelled and
+// nothing is written.
+func TestHeartbeatLostLeaseCancelsHandler(t *testing.T) {
+	for _, lost := range []error{ErrStaleClaim, ErrInvalidState, ErrNotFound} {
+		t.Run(lost.Error(), func(t *testing.T) {
+			store := &fakeStore{renewFunc: func() error { return lost }}
+			var cause error
+			worker := newHeartbeatWorker(t, store, func(ctx context.Context, job Job) error {
+				err := waitForCancel(ctx, job)
+				cause = context.Cause(ctx) // why were we cancelled?
+				return err
+			})
+
+			err := worker.RunOnce(context.Background())
+
+			if !errors.Is(err, lost) {
+				t.Fatalf("run error = %v, want %v", err, lost)
+			}
+			if !errors.Is(cause, lost) {
+				t.Fatalf("handler saw cause %v, want %v", cause, lost)
+			}
+			assertNothingRecorded(t, store)
+		})
+	}
+}
+
+// Cancellation is only a request. Even if the handler ignores it and reports
+// success, a worker that lost its lease must not call Complete.
+func TestHeartbeatLostLeaseBeatsHandlerSuccess(t *testing.T) {
+	store := &fakeStore{renewFunc: func() error { return ErrStaleClaim }}
+	worker := newHeartbeatWorker(t, store, func(ctx context.Context, _ Job) error {
+		<-ctx.Done()
+		return nil // claims success anyway
+	})
+
+	if err := worker.RunOnce(context.Background()); !errors.Is(err, ErrStaleClaim) {
+		t.Fatalf("run error = %v, want ErrStaleClaim", err)
+	}
+	assertNothingRecorded(t, store)
+}
+
+// One failed renewal (a network blip) is reported but does not stop the job.
+func TestHeartbeatSurvivesTemporaryError(t *testing.T) {
+	blip := errors.New("connection reset")
+	recovered := make(chan struct{}, 100)
+	calls := 0 // only the heartbeat goroutine touches this
+	store := &fakeStore{renewFunc: func() error {
+		calls++
+		if calls == 1 {
+			return blip
+		}
+		recovered <- struct{}{}
+		return nil
+	}}
+
+	var reported []error
+	worker := newHeartbeatWorker(t, store,
+		func(ctx context.Context, _ Job) error {
+			select {
+			case <-recovered:
+				return ctx.Err() // nil unless we were wrongly cancelled
+			case <-time.After(2 * time.Second):
+				return errors.New("heartbeat did not try again")
+			}
+		},
+		// A longer lease than usual, so a slow test machine cannot let it expire.
+		WithLeaseDuration(600*time.Millisecond),
+		WithErrorReporter(func(err error) { reported = append(reported, err) }),
+	)
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+	if store.completedID != "job-1" {
+		t.Fatalf("completed = %q, want job-1", store.completedID)
+	}
+	if len(reported) != 1 || !errors.Is(reported[0], blip) {
+		t.Fatalf("reported = %v, want the one temporary error", reported)
+	}
+}
+
+// If renewal keeps failing for a whole lease, we must assume the job is lost.
+func TestHeartbeatGivesUpWhenLeaseExpires(t *testing.T) {
+	outage := errors.New("database unavailable")
+	store := &fakeStore{renewFunc: func() error { return outage }}
+	worker := newHeartbeatWorker(t, store, waitForCancel)
+
+	if err := worker.RunOnce(context.Background()); !errors.Is(err, outage) {
+		t.Fatalf("run error = %v, want the outage", err)
+	}
+	if got := store.renewals.Load(); got < 2 {
+		t.Fatalf("renewal attempts = %d, want several before giving up", got)
+	}
+	assertNothingRecorded(t, store)
+}
+
+// Cancelling the worker reaches the handler and does not leave RunOnce stuck.
+func TestHeartbeatStopsOnWorkerShutdown(t *testing.T) {
+	ctx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+
+	var handlerErr error
+	worker := newHeartbeatWorker(t, &fakeStore{}, func(handlerCtx context.Context, job Job) error {
+		shutdown()
+		handlerErr = waitForCancel(handlerCtx, job)
+		return handlerErr
+	})
+
+	// The return value is not checked: what should be saved for a job that was
+	// interrupted by shutdown is decided later (BUILD-GUIDE Lesson 21).
+	_ = worker.RunOnce(ctx)
+
+	if !errors.Is(handlerErr, context.Canceled) {
+		t.Fatalf("handler error = %v, want context.Canceled", handlerErr)
+	}
+}
+
+// Without a claim token we cannot prove ownership, so the job must not run.
+func TestRunOnceRejectsJobWithoutClaimToken(t *testing.T) {
+	for name, token := range map[string]*string{"missing": nil, "empty": claimToken("")} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeStore{}
+			ran := false
+			worker := newHeartbeatWorker(t, store, func(context.Context, Job) error {
+				ran = true
+				return nil
+			})
+			store.claimedJob.ClaimToken = token
+
+			if err := worker.RunOnce(context.Background()); err == nil {
+				t.Fatal("run once succeeded, want an error")
+			}
+			if ran {
+				t.Fatal("handler ran for a job with no claim token")
+			}
+			assertNothingRecorded(t, store)
+		})
+	}
+}
+
+// A job type nobody registered is recorded as a failure, using the claim token.
+func TestRunOnceFailsUnknownJobType(t *testing.T) {
+	store := &fakeStore{}
+	worker := newHeartbeatWorker(t, store, func(context.Context, Job) error { return nil })
+	store.claimedJob.Type = "unknown"
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+	if store.failedID != "job-1" || store.failedToken != "token-1" {
+		t.Fatalf("failed=%q token=%q, want job-1 failed with token-1", store.failedID, store.failedToken)
+	}
+}
+
+// If saving the result is rejected, the caller must hear about it.
+func TestRunOnceReturnsCompleteError(t *testing.T) {
+	store := &fakeStore{completeFunc: func() error { return ErrStaleClaim }}
+	worker := newHeartbeatWorker(t, store, func(context.Context, Job) error { return nil })
+
+	if err := worker.RunOnce(context.Background()); !errors.Is(err, ErrStaleClaim) {
+		t.Fatalf("run error = %v, want ErrStaleClaim", err)
+	}
+}
+
+// ---- Fake stores ----
+
 type fakeStore struct {
 	claimedJob     Job
 	claimErr       error
@@ -243,6 +533,12 @@ type fakeStore struct {
 	failureReason  string
 	completedToken string
 	failedToken    string
+
+	// Optional hooks, so a test can decide how the store behaves.
+	renewFunc    func() error
+	completeFunc func() error
+	// renewals is atomic because the heartbeat goroutine writes it.
+	renewals atomic.Int32
 }
 
 type queueStore struct {
@@ -265,6 +561,18 @@ func (s *fakeStore) ClaimNext(ctx context.Context, workerID string, _ time.Durat
 func (s *fakeStore) Complete(_ context.Context, id, claimToken string) error {
 	s.completedID = id
 	s.completedToken = claimToken
+	if s.completeFunc != nil {
+		return s.completeFunc()
+	}
+	return nil
+}
+
+// RenewLease counts heartbeats and lets a test choose the result.
+func (s *fakeStore) RenewLease(context.Context, string, string, time.Duration) error {
+	s.renewals.Add(1)
+	if s.renewFunc != nil {
+		return s.renewFunc()
+	}
 	return nil
 }
 func (s *fakeStore) Fail(_ context.Context, id, claimToken, reason string) error {
@@ -311,6 +619,11 @@ func (*queueStore) Complete(context.Context, string, string) error {
 
 // Fail is intentionally a no-op: the test handler always succeeds.
 func (*queueStore) Fail(context.Context, string, string, string) error {
+	return nil
+}
+
+// RenewLease is a no-op: this test is not about leases.
+func (*queueStore) RenewLease(context.Context, string, string, time.Duration) error {
 	return nil
 }
 

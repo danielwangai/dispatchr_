@@ -57,4 +57,6 @@ func (s *externalStore) Complete(_ context.Context, id, _ string) error {
 }
 func (*externalStore) Fail(context.Context, string, string, string) error { return nil }
 
+func (*externalStore) RenewLease(context.Context, string, string, time.Duration) error { return nil }
+
 var _ dispatchr.Store = (*externalStore)(nil)

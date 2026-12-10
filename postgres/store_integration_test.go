@@ -633,6 +633,316 @@ func TestStoreClaimNextDoesNotClaimJobWithActiveLease(t *testing.T) {
 	}
 }
 
+// ---- Lease tests ----
+//
+// Lease times are compared inside the database (against NOW()), because that is
+// the clock the store uses. Your computer's clock may differ from it.
+
+const leaseJobID = "00000000-0000-0000-0000-000000000100"
+
+// newLeaseStore returns a store over an empty table holding one pending job.
+func newLeaseStore(t *testing.T) (*postgres.Store, *pgxpool.Pool) {
+	t.Helper()
+	pool := testPool(t)
+	clearJobs(t, pool)
+	store := postgres.NewStore(pool)
+	if err := store.Create(context.Background(), pendingJob(leaseJobID, time.Now().UTC())); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	return store, pool
+}
+
+func claim(t *testing.T, store *postgres.Store, workerID string, lease time.Duration) dispatchr.Job {
+	t.Helper()
+	job, err := store.ClaimNext(context.Background(), workerID, lease)
+	if err != nil {
+		t.Fatalf("claim by %s: %v", workerID, err)
+	}
+	return job
+}
+
+// expireLease moves the lease into the past, as if its worker had died long ago.
+// This is faster and more reliable than sleeping.
+func expireLease(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(),
+		"UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", leaseJobID)
+	if err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+}
+
+// assertLeaseRemaining checks how far in the future the lease ends.
+func assertLeaseRemaining(t *testing.T, pool *pgxpool.Pool, want time.Duration) {
+	t.Helper()
+	var seconds float64
+	err := pool.QueryRow(context.Background(),
+		"SELECT EXTRACT(EPOCH FROM lease_expires_at - NOW())::float8 FROM jobs WHERE id = $1", leaseJobID).Scan(&seconds)
+	if err != nil {
+		t.Fatalf("read lease: %v", err)
+	}
+	got := time.Duration(seconds * float64(time.Second))
+	if got > want || got < want-5*time.Second {
+		t.Fatalf("lease ends in %s, want about %s", got, want)
+	}
+}
+
+func TestStoreClaimNextSetsLeaseDuration(t *testing.T) {
+	store, pool := newLeaseStore(t)
+	claim(t, store, "worker-a", 30*time.Second)
+	assertLeaseRemaining(t, pool, 30*time.Second)
+}
+
+func TestStoreRenewLeaseSetsLeaseDuration(t *testing.T) {
+	store, pool := newLeaseStore(t)
+	job := claim(t, store, "worker-a", 10*time.Second)
+
+	if err := store.RenewLease(context.Background(), job.ID, *job.ClaimToken, time.Minute); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	// About one minute: not the old 10 seconds, and not hours.
+	assertLeaseRemaining(t, pool, time.Minute)
+}
+
+// A renewed job is not recovered when its original lease would have ended.
+func TestStoreRenewLeaseDelaysRecovery(t *testing.T) {
+	store, _ := newLeaseStore(t)
+	job := claim(t, store, "worker-a", 200*time.Millisecond)
+
+	if err := store.RenewLease(context.Background(), job.ID, *job.ClaimToken, time.Minute); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // past the original lease
+
+	if _, err := store.ClaimNext(context.Background(), "worker-b", time.Minute); !errors.Is(err, dispatchr.ErrNoJobAvailable) {
+		t.Fatalf("claim error = %v, want ErrNoJobAvailable", err)
+	}
+}
+
+// The central safety rule: once worker B takes over, worker A can no longer
+// renew, complete or fail the job.
+func TestStoreStaleWorkerIsRejected(t *testing.T) {
+	ctx := context.Background()
+	store, pool := newLeaseStore(t)
+	old := claim(t, store, "worker-a", time.Minute)
+	expireLease(t, pool)
+	current := claim(t, store, "worker-b", time.Minute)
+
+	attempts := map[string]error{
+		"renew":    store.RenewLease(ctx, old.ID, *old.ClaimToken, time.Minute),
+		"complete": store.Complete(ctx, old.ID, *old.ClaimToken),
+		"fail":     store.Fail(ctx, old.ID, *old.ClaimToken, "late failure"),
+	}
+	for name, err := range attempts {
+		if !errors.Is(err, dispatchr.ErrStaleClaim) {
+			t.Errorf("stale %s error = %v, want ErrStaleClaim", name, err)
+		}
+	}
+
+	// Nothing worker A did may have changed the job.
+	got, err := store.Get(ctx, current.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != dispatchr.StatusProcessing || got.LastError != nil ||
+		got.ClaimToken == nil || *got.ClaimToken != *current.ClaimToken {
+		t.Fatalf("job = %#v, want it untouched and owned by worker-b", got)
+	}
+
+	// The rightful owner can finish.
+	if err := store.Complete(ctx, current.ID, *current.ClaimToken); err != nil {
+		t.Fatalf("current owner complete: %v", err)
+	}
+}
+
+// An expired lease only makes a job available. Until someone takes it, the
+// original worker still holds the token and may finish.
+func TestStoreLateOwnerCanFinishIfNotReclaimed(t *testing.T) {
+	store, pool := newLeaseStore(t)
+	job := claim(t, store, "worker-a", time.Minute)
+	expireLease(t, pool)
+
+	if err := store.Complete(context.Background(), job.ID, *job.ClaimToken); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+}
+
+// Many workers notice the same abandoned job; exactly one may take it.
+func TestStoreExpiredJobIsReclaimedOnce(t *testing.T) {
+	store, pool := newLeaseStore(t)
+	claim(t, store, "crashed-worker", time.Minute)
+	expireLease(t, pool)
+
+	const workers = 20
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start // begin together
+			_, err := store.ClaimNext(context.Background(), "recovery-worker", time.Minute)
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	winners := 0
+	for err := range results {
+		switch {
+		case err == nil:
+			winners++
+		case !errors.Is(err, dispatchr.ErrNoJobAvailable):
+			t.Errorf("claim: %v", err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("%d workers reclaimed the job, want 1", winners)
+	}
+}
+
+// A finished job has no owner, and its old token is useless.
+func TestStoreFinishingClearsOwnership(t *testing.T) {
+	ctx := context.Background()
+	finishers := map[string]func(*postgres.Store, dispatchr.Job) error{
+		"complete": func(s *postgres.Store, j dispatchr.Job) error { return s.Complete(ctx, j.ID, *j.ClaimToken) },
+		"fail":     func(s *postgres.Store, j dispatchr.Job) error { return s.Fail(ctx, j.ID, *j.ClaimToken, "boom") },
+	}
+	for name, finish := range finishers {
+		t.Run(name, func(t *testing.T) {
+			store, _ := newLeaseStore(t)
+			job := claim(t, store, "worker-a", time.Minute)
+			if err := finish(store, job); err != nil {
+				t.Fatalf("finish: %v", err)
+			}
+
+			got, err := store.Get(ctx, job.ID)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			if got.LockedBy != nil || got.LeaseExpiresAt != nil || got.ClaimToken != nil {
+				t.Fatalf("ownership not cleared: %#v", got)
+			}
+			err = store.RenewLease(ctx, job.ID, *job.ClaimToken, time.Minute)
+			if !errors.Is(err, dispatchr.ErrInvalidState) {
+				t.Fatalf("renew after finish = %v, want ErrInvalidState", err)
+			}
+		})
+	}
+}
+
+func TestStoreRenewLeaseRejectsBadRequests(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newLeaseStore(t)
+	const token = "00000000-0000-0000-0000-0000000000f2"
+
+	tests := []struct {
+		name  string
+		id    string
+		lease time.Duration
+		want  error
+	}{
+		{"job not claimed", leaseJobID, time.Minute, dispatchr.ErrInvalidState},
+		{"job does not exist", "00000000-0000-0000-0000-000000000999", time.Minute, dispatchr.ErrNotFound},
+		{"zero duration", leaseJobID, 0, dispatchr.ErrInvalidLeaseDuration},
+		{"negative duration", leaseJobID, -time.Second, dispatchr.ErrInvalidLeaseDuration},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := store.RenewLease(ctx, test.id, token, test.lease); !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
+// KNOWN GAP: a job abandoned on its last attempt is never picked up again and
+// stays "processing". BUILD-GUIDE Lesson 6 changes this to dead_lettered; update
+// this test then.
+func TestStoreDoesNotReclaimExhaustedJob(t *testing.T) {
+	ctx := context.Background()
+	store, pool := newLeaseStore(t)
+	for range 3 { // max_attempts is 3
+		claim(t, store, "crashing-worker", time.Minute)
+		expireLease(t, pool)
+	}
+
+	if _, err := store.ClaimNext(ctx, "worker-b", time.Minute); !errors.Is(err, dispatchr.ErrNoJobAvailable) {
+		t.Fatalf("claim error = %v, want ErrNoJobAvailable", err)
+	}
+	got, err := store.Get(ctx, leaseJobID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != dispatchr.StatusProcessing || got.Attempts != 3 {
+		t.Fatalf("status=%s attempts=%d, want processing after 3", got.Status, got.Attempts)
+	}
+}
+
+// Everything together: a real worker runs a job for longer than its lease while
+// a second worker keeps trying to take it.
+func TestWorkerKeepsLongJobFromBeingStolen(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newLeaseStore(t)
+
+	const lease = time.Second
+	started := make(chan struct{})
+	registry := dispatchr.NewRegistry()
+	err := registry.Register("send_email", dispatchr.HandlerFunc(func(ctx context.Context, _ dispatchr.Job) error {
+		close(started)
+		select {
+		case <-time.After(5 * lease / 2): // two and a half leases
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	worker, err := dispatchr.NewWorker(store, registry,
+		dispatchr.WithWorkerID("worker-a"), dispatchr.WithLeaseDuration(lease))
+	if err != nil {
+		t.Fatalf("new worker: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- worker.RunOnce(ctx) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("worker stopped before the handler started: %v", err)
+	}
+
+	// Keep trying to steal the job until the first worker finishes.
+	for running := true; running; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run once: %v", err)
+			}
+			running = false
+		case <-time.After(100 * time.Millisecond):
+			if _, err := store.ClaimNext(ctx, "worker-b", lease); !errors.Is(err, dispatchr.ErrNoJobAvailable) {
+				t.Fatalf("second claim = %v, want ErrNoJobAvailable", err)
+			}
+		}
+	}
+
+	got, err := store.Get(ctx, leaseJobID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != dispatchr.StatusCompleted || got.Attempts != 1 {
+		t.Fatalf("status=%s attempts=%d, want completed on attempt 1", got.Status, got.Attempts)
+	}
+}
+
+// ---- Shared helpers ----
+
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 

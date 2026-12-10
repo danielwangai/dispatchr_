@@ -26,4 +26,5 @@ type Store interface {
 	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (Job, error)
 	Complete(ctx context.Context, id, claimToken string) error
 	Fail(ctx context.Context, id, claimToken, reason string) error
+	RenewLease(ctx context.Context, id, claimToken string, leaseDuration time.Duration) error
 }

@@ -140,6 +140,31 @@ func (s *Store) Fail(ctx context.Context, id, claimToken, reason string) error {
 	return nil
 }
 
+// RenewLease extends the lease of a processing job owned by claimToken.
+// It uses the PostgreSQL clock so lease expiry stays consistent with ClaimNext.
+func (s *Store) RenewLease(ctx context.Context, id, claimToken string, leaseDuration time.Duration) error {
+	if leaseDuration <= 0 {
+		return dispatchr.ErrInvalidLeaseDuration
+	}
+
+	const query = `
+		UPDATE jobs
+		SET lease_expires_at = NOW() + ($4::bigint * INTERVAL '1 microsecond'),
+			updated_at = NOW()
+		WHERE id = $1 AND status = $2 AND claim_token = $3`
+
+	tag, err := s.pool.Exec(ctx, query, id, dispatchr.StatusProcessing, claimToken, leaseDuration.Microseconds())
+	if err != nil {
+		return fmt.Errorf("renew lease for job id: %s: %w", id, err)
+	}
+
+	if tag.RowsAffected() == 0 {
+		return s.classifyProcessingError(ctx, id, claimToken)
+	}
+
+	return nil
+}
+
 func (s *Store) classifyProcessingError(ctx context.Context, id, claimToken string) error {
 	var (
 		status       dispatchr.Status
