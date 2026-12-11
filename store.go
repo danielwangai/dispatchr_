@@ -20,9 +20,17 @@ var (
 
 // Store persists jobs and coordinates their lifecycle transitions.
 // Database adapters such as PostgreSQL implement this interface.
+//
+// Complete, Fail and RenewLease act only on a processing job whose current claim
+// token matches the one given. Otherwise they change nothing and return
+// ErrNotFound (no such job), ErrInvalidState (the job is not processing) or
+// ErrStaleClaim (the token has been replaced).
 type Store interface {
 	Create(ctx context.Context, job Job) error
 	Get(ctx context.Context, id string) (Job, error)
+	// ClaimNext takes a pending job, or a processing job whose lease has expired,
+	// if it has attempts left. It counts the attempt and sets a new owner, lease
+	// expiry and claim token. Only one caller may win a given claim.
 	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (Job, error)
 	Complete(ctx context.Context, id, claimToken string) error
 	Fail(ctx context.Context, id, claimToken, reason string) error

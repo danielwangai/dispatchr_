@@ -30,7 +30,7 @@ The API and a worker may initially run in the same executable, but they have sep
 
 ## Storage adapters
 
-The core queue depends on a storage contract rather than PostgreSQL-specific types or SQL. The contract includes durable enqueueing, status lookup, atomic claiming, completion/failure recording, and idempotency support.
+The core queue depends on a storage contract rather than PostgreSQL-specific types or SQL. The contract includes durable enqueueing, status lookup, atomic claiming, lease renewal, and completion/failure recording. Idempotency support is planned.
 
 ```text
 Dispatchr core -> Store contract -> PostgreSQL adapter (default)
@@ -67,12 +67,13 @@ flowchart TB
     Pending -->|"A worker takes the job"| Processing["Processing"]
     Processing -->|"Work succeeds"| Completed["Completed"]
     Processing -->|"Work fails or no handler exists"| Failed["Failed"]
+    Processing -->|"Lease expires, attempts remain"| Processing
     Completed --> End((End))
     Failed --> End
 ```
 
 - `pending`: accepted and eligible for a worker.
-- `processing`: atomically claimed by one worker.
+- `processing`: claimed by one worker, which holds a lease on it.
 - `completed`: the handler succeeded and completion was persisted.
 - `failed`: the handler failed, or no handler was registered for its type.
 
@@ -85,8 +86,10 @@ Workers use a pull model: each worker asks the configured storage adapter for on
 ```sql
 SELECT id
 FROM jobs
-WHERE status = 'pending'
+WHERE (status = 'pending'
+       OR (status = 'processing' AND lease_expires_at <= NOW()))
   AND attempts < max_attempts
+ORDER BY created_at, id
 FOR UPDATE SKIP LOCKED
 LIMIT 1;
 ```
@@ -98,13 +101,20 @@ LIMIT 1;
 Dispatchr already guarantees durable acceptance: once `POST /jobs` succeeds,
 the job is stored in PostgreSQL and survives an API restart.
 
-It does **not yet** provide full at-least-once delivery. If a worker crashes
-after claiming a job, the job remains `processing` because lease expiry and
-recovery are not implemented yet.
-
-The target model is at-least-once delivery: an expired lease will make an
-abandoned job eligible again. That prevents silent loss, but means a handler
+Execution is at-least-once for jobs with attempts left: an expired lease makes
+an abandoned job eligible again. That prevents silent loss, but means a handler
 may run more than once after a crash.
+
+## Leases, heartbeats and claim tokens
+
+Each claim records the worker ID, a lease expiry, a new claim token, and one more
+attempt. Lease times use the database clock.
+
+While the handler runs, the worker renews the lease every third of its duration
+(30 seconds by default). Renewal, completion and failure all require the current
+claim token, so a worker that has been replaced cannot change the job. When a
+worker finds that it has lost a lease, it cancels the handler's context and
+records nothing. Cancellation is cooperative.
 
 ## Idempotent handlers
 
@@ -114,18 +124,20 @@ Handlers must make repeated execution safe. Each business operation uses a stabl
 invoice:order_123
 ```
 
-The configured storage adapter enforces uniqueness for that key. A retry retrieves the existing invoice rather than creating a second one. When an external provider supports it, use the same stable key with that provider as well.
+The handler enforces uniqueness for that key, for example with a unique constraint in its own database, so a rerun finds the existing invoice rather than creating a second one. When an external provider supports idempotency keys, use the same stable key there. Dispatchr does not yet deduplicate job submissions; that is planned (Phase 5).
 
 ```text
-atomic claim prevents concurrent duplicate work
+atomic claim prevents two workers from claiming the same job at once
 idempotency prevents retry duplicate effects
 ```
 
-## Crash recovery and future phases
+## Known limits and future phases
 
-The initial version records a claimed job as `processing`. A worker crash can leave that job in this state.
+A job abandoned on its last attempt stays `processing`. A handler error marks the
+job `failed` with no retry.
 
-Later phases add a worker ID, lease expiry, and heartbeats. When a lease expires, another worker can reclaim the abandoned job. Retries will use exponential backoff and eventually move permanently failing jobs to a dead-letter state.
+Later phases add retries with exponential backoff, a dead-letter state, and
+submission deduplication.
 
 ## API contract
 
@@ -143,7 +155,7 @@ flowchart TD
     Client["Client application"] -->|"Submit a job"| API["Job API"]
     API -->|"Save as pending"| Storage[("Job storage<br/>PostgreSQL")]
 
-    Storage -->|"Give one pending job"| Worker["Background worker"]
+    Storage -->|"Give one pending or abandoned job"| Worker["Background worker"]
     Worker -->|"Run the job"| Handler["Application job handler"]
     Handler -->|"Success or error"| Worker
     Worker -->|"Record completed or failed"| Storage
