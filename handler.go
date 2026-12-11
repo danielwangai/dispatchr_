@@ -1,4 +1,3 @@
-// Package dispatchr exposes the extension points used to run background jobs.
 package dispatchr
 
 import (
@@ -21,6 +20,11 @@ var (
 
 // Handler executes one job. Returning an error tells a worker that execution
 // failed, allowing it to record the failure in the job store.
+//
+// Handle may be called more than once for the same job, so it must be
+// idempotent. ctx is cancelled if the worker loses the job's lease or is shut
+// down. Pass ctx to database and network calls, and return when it is done.
+// Cancellation is cooperative: a handler that ignores ctx keeps running.
 type Handler interface {
 	Handle(ctx context.Context, job Job) error
 }

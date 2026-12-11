@@ -82,6 +82,9 @@ func run() error {
 				observedStore,
 				registry,
 				dispatchr.WithWorkerID(workerID),
+				// A crashed worker's job can be claimed again after this long.
+				// While a handler runs, the worker renews the lease itself.
+				dispatchr.WithLeaseDuration(30*time.Second),
 				dispatchr.WithErrorReporter(func(err error) {
 					// Attach the worker ID to unexpected-cycle errors.
 					logger.Error(
@@ -131,8 +134,8 @@ type loggingStore struct {
 	logger logging.Logger
 }
 
-func (s loggingStore) ClaimNext(ctx context.Context, workerID string) (dispatchr.Job, error) {
-	job, err := s.Store.ClaimNext(ctx, workerID)
+func (s loggingStore) ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (dispatchr.Job, error) {
+	job, err := s.Store.ClaimNext(ctx, workerID, leaseDuration)
 	switch {
 	case err == nil:
 		// worker successfully claimed one job
@@ -157,6 +160,10 @@ func (s loggingStore) ClaimNext(ctx context.Context, workerID string) (dispatchr
 func registerHandlers(logger logging.Logger) (*dispatchr.Registry, error) {
 	// Step 1: create the application's job-type registry.
 	registry := dispatchr.NewRegistry()
+
+	// Handlers can run more than once, so real ones must be idempotent. They
+	// should also pass their context to any slow call, because it is cancelled
+	// if the job's lease is lost. These simulated handlers do no real work.
 
 	// Step 2: register a simulated email job.
 	if err := registry.Register("send_email", dispatchr.HandlerFunc(func(_ context.Context, job dispatchr.Job) error {
